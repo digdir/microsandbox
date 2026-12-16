@@ -150,12 +150,7 @@ impl LocalBackend {
                 .map(|process| process.alive())
                 .transpose()?
                 .unwrap_or(false),
-            None if !lock_owned
-                && run
-                    .as_ref()
-                    .and_then(|run| run.pid)
-                    .is_some_and(Self::pid_is_alive) =>
-            {
+            None if !lock_owned && run.as_ref().is_some_and(Self::run_process_is_alive) => {
                 return Err(MicrosandboxError::Runtime("cannot prove legacy runtime ownership: no matching SDK process record; refusing to report stop complete".into()));
             }
             _ => false,

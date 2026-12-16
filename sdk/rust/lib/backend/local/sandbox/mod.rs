@@ -25,6 +25,7 @@ use microsandbox_db::{DbReadConnection, DbWriteConnection};
 use microsandbox_image::{Digest, GlobalCache};
 #[cfg(unix)]
 use microsandbox_runtime::ipc::SandboxSocketPaths;
+use microsandbox_utils::process::PidStart;
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
     sea_query::Expr,
@@ -169,7 +170,9 @@ impl LocalBackend {
             })
             .transpose()?
             .flatten();
-        if let Some(pid) = previous_run.and_then(|run| run.pid) {
+        if let Some(previous_run) = previous_run
+            && let Some(pid) = previous_run.pid
+        {
             let alive = || -> MicrosandboxResult<bool> {
                 #[cfg(windows)]
                 if let Some(owner) = &previous_owner {
@@ -180,7 +183,7 @@ impl LocalBackend {
                         .transpose()?
                         .unwrap_or(false));
                 }
-                Ok(!Self::pid_has_exited(pid))
+                Ok(Self::run_process_is_alive(&previous_run))
             };
             let start = std::time::Instant::now();
             while start.elapsed() < Duration::from_secs(5) && alive()? {
@@ -767,10 +770,7 @@ impl LocalBackend {
         #[cfg(not(windows))]
         let run = Self::load_active_run(pools.read(), sandbox.id).await?;
         #[allow(unused_mut)]
-        let mut alive = run
-            .as_ref()
-            .and_then(|run| run.pid)
-            .is_some_and(Self::pid_is_alive);
+        let mut alive = run.as_ref().is_some_and(Self::run_process_is_alive);
         #[cfg(windows)]
         if let (Some((_, sandboxes_dir)), Some(run)) = (socket_roots, &run)
             && let Some(owner) = crate::runtime::ownership::recorded_owner(
@@ -879,7 +879,7 @@ impl LocalBackend {
         };
 
         #[allow(unused_mut)]
-        let mut alive = run.pid.is_some_and(Self::pid_is_alive);
+        let mut alive = Self::run_process_is_alive(&run);
         #[cfg(windows)]
         if let Some((_, sandboxes_dir)) = socket_roots
             && let Some(owner) = crate::runtime::ownership::recorded_owner(
@@ -1150,6 +1150,34 @@ impl LocalBackend {
     /// Whether `pid` refers to a live process.
     pub(super) fn pid_is_alive(pid: i32) -> bool {
         microsandbox_utils::process::pid_is_alive(pid)
+    }
+
+    /// Whether the run's PID still names a live process that can be its runtime.
+    ///
+    /// The host may give the PID to another process once the runtime has
+    /// exited, for example after a reboot. A runtime records its run after it
+    /// has started, so a process that started after the run did is another
+    /// process. A runtime also runs as the account that launched it, so a
+    /// process that denies this account any query is not one either. When the
+    /// start time cannot be read, a live PID still counts.
+    pub(super) fn run_process_is_alive(run: &run_entity::Model) -> bool {
+        let Some(pid) = run.pid else {
+            return false;
+        };
+        if !Self::pid_is_alive(pid) {
+            return false;
+        }
+
+        match microsandbox_utils::process::pid_start(pid) {
+            PidStart::At(process_started) => run.started_at.is_none_or(|run_started| {
+                crate::runtime::reap::creation_may_belong_to_run(
+                    process_started,
+                    run_started.and_utc().timestamp_micros(),
+                )
+            }),
+            PidStart::Denied => false,
+            PidStart::Unknown => true,
+        }
     }
 
     /// Whether `pid` has exited without consuming its wait status.
@@ -2556,5 +2584,297 @@ mod tests {
         // Cleanup the live process.
         unsafe { libc::kill(live_pid, libc::SIGKILL) };
         waiter.join().unwrap();
+    }
+
+    /// A live process that is not a runtime, killed when dropped.
+    struct UnrelatedProcess(std::process::Child);
+
+    impl UnrelatedProcess {
+        fn start() -> Self {
+            #[cfg(unix)]
+            let child = std::process::Command::new("sleep").arg("60").spawn();
+            #[cfg(windows)]
+            let child = std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn();
+            Self(child.unwrap())
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+
+        fn is_alive(&mut self) -> bool {
+            // Windows sets the exit code of a terminated process before its
+            // handle is signalled, so check both.
+            self.0.try_wait().unwrap().is_none() && LocalBackend::pid_is_alive(self.pid())
+        }
+
+        /// Make every later attempt to open the process fail with access
+        /// denied, as a service's process does for an ordinary account.
+        #[cfg(windows)]
+        fn deny_every_handle(&self) {
+            use std::os::windows::io::AsRawHandle;
+
+            use windows_sys::Win32::Security::{
+                ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl,
+                InitializeSecurityDescriptor, SECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+                SetSecurityDescriptorDacl,
+            };
+
+            // From SystemServices, which the SDK's windows-sys features leave out.
+            const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+            let mut acl: ACL = unsafe { std::mem::zeroed() };
+            let mut descriptor: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            let descriptor_ptr = (&raw mut descriptor).cast();
+            unsafe {
+                assert_ne!(
+                    InitializeAcl(&mut acl, size_of::<ACL>() as u32, ACL_REVISION),
+                    0
+                );
+                assert_ne!(
+                    InitializeSecurityDescriptor(descriptor_ptr, SECURITY_DESCRIPTOR_REVISION),
+                    0
+                );
+                assert_ne!(SetSecurityDescriptorDacl(descriptor_ptr, 1, &acl, 0), 0);
+                assert_ne!(
+                    SetKernelObjectSecurity(
+                        self.0.as_raw_handle(),
+                        DACL_SECURITY_INFORMATION,
+                        descriptor_ptr,
+                    ),
+                    0
+                );
+            }
+        }
+    }
+
+    impl Drop for UnrelatedProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn run_record(
+        pid: Option<i32>,
+        started_at: Option<chrono::NaiveDateTime>,
+    ) -> run_entity::Model {
+        run_entity::Model {
+            id: 1,
+            sandbox_id: 1,
+            pid,
+            status: run_entity::RunStatus::Running,
+            exit_code: None,
+            exit_signal: None,
+            termination_reason: None,
+            termination_detail: None,
+            signals_sent: None,
+            started_at,
+            terminated_at: None,
+        }
+    }
+
+    async fn insert_run_started_at(
+        pools: &DbPools,
+        sandbox_id: i32,
+        pid: i32,
+        status: run_entity::RunStatus,
+        started_at: chrono::NaiveDateTime,
+    ) -> i32 {
+        let terminated = status == run_entity::RunStatus::Terminated;
+        run_entity::Entity::insert(run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            pid: Set(Some(pid)),
+            status: Set(status),
+            exit_code: Set(terminated.then_some(0)),
+            termination_reason: Set(terminated.then_some(run_entity::TerminationReason::Completed)),
+            started_at: Set(Some(started_at)),
+            terminated_at: Set(terminated.then(|| started_at + chrono::Duration::hours(1))),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap()
+        .last_insert_id
+    }
+
+    #[test]
+    fn run_process_identity_follows_the_process_start_time() {
+        let process = UnrelatedProcess::start();
+        let now = chrono::Utc::now().naive_utc();
+
+        let older_process = run_record(
+            Some(process.pid()),
+            Some(now + chrono::Duration::minutes(1)),
+        );
+        let newer_process = run_record(Some(process.pid()), Some(now - chrono::Duration::days(1)));
+        let unknown_start = run_record(Some(process.pid()), None);
+        let no_process = run_record(Some(dead_pid()), Some(now));
+        let no_pid = run_record(None, Some(now));
+
+        assert!(LocalBackend::run_process_is_alive(&older_process));
+        assert!(!LocalBackend::run_process_is_alive(&newer_process));
+        assert!(LocalBackend::run_process_is_alive(&unknown_start));
+        assert!(!LocalBackend::run_process_is_alive(&no_process));
+        assert!(!LocalBackend::run_process_is_alive(&no_pid));
+    }
+
+    #[tokio::test]
+    async fn start_does_not_wait_for_a_newer_process_holding_the_previous_run_pid() {
+        #[cfg(unix)]
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let home = tempdir().unwrap();
+        let backend = Arc::new(
+            crate::test_support::local_backend_builder(home.path())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let pools = backend.db().await.unwrap();
+        let id = LocalBackend::insert_sandbox_record(pools.write(), &test_config("reused-pid"))
+            .await
+            .unwrap();
+        LocalBackend::update_sandbox_status(pools.write(), id, SandboxStatus::Stopped)
+            .await
+            .unwrap();
+
+        // The run ended cleanly a day ago; the host has since given its PID
+        // to another process, as after a reboot.
+        let mut unrelated = UnrelatedProcess::start();
+        let a_day_ago = chrono::Utc::now().naive_utc() - chrono::Duration::days(1);
+        insert_run_started_at(
+            pools,
+            id,
+            unrelated.pid(),
+            run_entity::RunStatus::Terminated,
+            a_day_ago,
+        )
+        .await;
+
+        let backend_dyn: Arc<dyn Backend> = backend.clone();
+        let started = std::time::Instant::now();
+        let result = backend
+            .start_sandbox(backend_dyn, "reused-pid", Some(id), SpawnMode::Attached)
+            .await;
+        let elapsed = started.elapsed();
+
+        if let Err(error) = &result {
+            assert!(
+                !matches!(error, crate::MicrosandboxError::SandboxStillRunning(_)),
+                "start waited for an unrelated process: {error}"
+            );
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "start waited {elapsed:?}"
+        );
+        assert!(unrelated.is_alive());
+    }
+
+    #[tokio::test]
+    async fn kill_leaves_a_newer_process_holding_the_run_pid_alone() {
+        #[cfg(unix)]
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let home = tempdir().unwrap();
+        let backend = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .await
+            .unwrap();
+        let pools = backend.db().await.unwrap();
+        let id = LocalBackend::insert_sandbox_record(pools.write(), &test_config("left-running"))
+            .await
+            .unwrap();
+        LocalBackend::update_sandbox_status(pools.write(), id, SandboxStatus::Running)
+            .await
+            .unwrap();
+
+        // The host went down with the VM running, so its run is still
+        // Running, and its PID now names another process.
+        let mut unrelated = UnrelatedProcess::start();
+        let a_day_ago = chrono::Utc::now().naive_utc() - chrono::Duration::days(1);
+        insert_run_started_at(
+            pools,
+            id,
+            unrelated.pid(),
+            run_entity::RunStatus::Running,
+            a_day_ago,
+        )
+        .await;
+
+        backend
+            .kill_sandbox("left-running", Some(id))
+            .await
+            .unwrap();
+
+        assert!(unrelated.is_alive(), "kill signalled an unrelated process");
+        let (model, pid) = backend
+            .sandbox_handle_state("left-running", Some(id))
+            .await
+            .unwrap();
+        assert_eq!(model.status, SandboxStatus::Crashed);
+        assert_eq!(pid, None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_lifecycle_releases_a_run_whose_pid_denies_this_account() {
+        let home = tempdir().unwrap();
+        let backend = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .await
+            .unwrap();
+        let pools = backend.db().await.unwrap();
+        let mut denied = UnrelatedProcess::start();
+        denied.deny_every_handle();
+        // A start time after the process's own leaves only the denial to
+        // tell that the process is not the runtime.
+        let in_an_hour = chrono::Utc::now().naive_utc() + chrono::Duration::hours(1);
+
+        for (name, recorded) in [("recorded-owner", true), ("pid-only", false)] {
+            let id = LocalBackend::insert_sandbox_record(pools.write(), &test_config(name))
+                .await
+                .unwrap();
+            LocalBackend::update_sandbox_status(pools.write(), id, SandboxStatus::Running)
+                .await
+                .unwrap();
+            let run_id = insert_run_started_at(
+                pools,
+                id,
+                denied.pid(),
+                run_entity::RunStatus::Running,
+                in_an_hour,
+            )
+            .await;
+            if recorded {
+                let runtime_dir = backend.sandboxes_dir().join(name).join("runtime");
+                fs::create_dir_all(&runtime_dir).unwrap();
+                fs::write(
+                    runtime_dir.join("sdk-process.json"),
+                    serde_json::json!({
+                        "sandbox_id": id,
+                        "run_id": run_id,
+                        "pid": denied.pid(),
+                        "birth": 1_u64,
+                        "lifecycle_lock": true,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+
+            let (model, pid) = backend
+                .sandbox_handle_state(name, Some(id))
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            assert_eq!(model.status, SandboxStatus::Crashed, "{name}");
+            assert_eq!(pid, None, "{name}");
+        }
+        assert!(denied.is_alive());
     }
 }

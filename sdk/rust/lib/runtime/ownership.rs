@@ -8,7 +8,7 @@ use std::time::Duration;
 use microsandbox_db::entity::run;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -50,6 +50,7 @@ pub(crate) struct RecordedOwner {
 //--------------------------------------------------------------------------------------------------
 
 impl RuntimeProcess {
+    /// Open the process holding `pid`, or `None` when no runtime of this account holds it.
     pub(crate) fn capture(pid: i32) -> io::Result<Option<Self>> {
         if pid <= 0 {
             return Err(io::Error::new(
@@ -67,7 +68,12 @@ impl RuntimeProcess {
         };
         if raw.is_null() {
             let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            // A runtime runs as the account that launched it, which may always
+            // query it. A process that denies this account, such as a service
+            // the PID was given to after a reboot, is therefore not a runtime.
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+                || error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+            {
                 Ok(None)
             } else {
                 Err(error)
