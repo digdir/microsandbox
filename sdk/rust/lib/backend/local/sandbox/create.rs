@@ -1902,8 +1902,7 @@ impl LocalBackend {
             .await?;
             if Self::load_latest_run(pools.read(), model.id)
                 .await?
-                .and_then(|run| run.pid)
-                .is_some_and(Self::pid_is_alive)
+                .is_some_and(|run| Self::run_process_is_alive(&run))
             {
                 return Err(MicrosandboxError::SandboxStillRunning(format!(
                     "cannot replace sandbox {:?}: its recorded runtime process is still alive",
@@ -1994,8 +1993,8 @@ impl LocalBackend {
         let run = Self::load_active_run(pools.read(), sandbox.id).await?;
         let pids: Vec<i32> = run
             .as_ref()
+            .filter(|model| Self::run_process_is_alive(model))
             .and_then(|model| model.pid)
-            .filter(|pid| Self::pid_is_alive(*pid))
             .into_iter()
             .collect();
 
